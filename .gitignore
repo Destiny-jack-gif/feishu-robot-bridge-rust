@@ -1,0 +1,7 @@
+/.env
+/.data/
+/system-prompt.md
+/target/
+/.idea/
+.DS_Store
+
