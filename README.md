@@ -2,16 +2,68 @@
 
 通过飞书长连接接收私聊及群里 `@` 机器人的文字、图片和图文消息。机器人先回复「收到，正在处理中～」，再把本机 Codex 或 Orca 的结果以 Markdown 卡片回复原消息。每个会话独立续聊，消息队列、去重记录和卡片发送进度由 SQLite 持久化。
 
-## 启动
+## 构建与启动
 
 构建需要 Rust stable 和 C 编译器，运行需要当前用户可用的 `codex` CLI。使用 Orca 时需要本机正在运行 Orca，且启动用户可以执行 `orca`。
 
 1. 根据 `.env.example` 在项目根目录配置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，也可以通过环境变量传入。`FEISHU_ALLOWED_OPEN_IDS` 可限制允许向本机 Codex 提问的用户。
 2. 在飞书应用中开启长连接，订阅 `im.message.receive_v1`。私聊需要 `im:message.p2p_msg:readonly` 和 `im:message:send_as_bot`，群聊还需要 `im:message.group_at_msg:readonly` 并将机器人加入群。下载图片需要 `im:message:readonly`、`im:message.history:readonly` 或 `im:message` 中至少一项。修改权限后发布应用版本。
-3. 停止使用同一个飞书应用的旧桥接或监听进程。在本项目根目录启动服务。
+
+### 准备终端环境
+
+以下命令以本机 macOS 的 `Admin` 账户为例。如果当前是 `root`，先单独执行以下命令，等切换到账户后再继续。已使用 `Admin` 时跳过此步。
+
+```bash
+su - Admin
+```
+
+进入项目根目录。其他机器请替换为实际路径。
+
+```bash
+cd /Users/Admin/wangrongyi/AiProject/project/feishu-robot-bridge-rust
+```
+
+如果执行 Cargo 命令时提示 `zsh: command not found: cargo`，在当前终端加载 rustup 安装的 Cargo 环境并检查版本。
+
+```bash
+source ~/.cargo/env
+cargo --version
+```
+
+### 仅构建
+
+```bash
+cargo build --release --locked
+```
+
+### 启动服务
+
+启动前先停止使用同一个飞书应用的旧桥接或监听进程。以下方式任选一种。
+
+**构建并在前台启动**，适合首次运行或修改源码后使用。
 
 ```bash
 cargo run --release --locked
+```
+
+**直接在前台启动**，使用已有构建产物，同时将日志追加到文件。
+
+```bash
+mkdir -p .data
+./target/release/feishu-robot-bridge 2>&1 | tee -a .data/bridge-run.log
+```
+
+**后台启动**，使用已有构建产物，关闭终端后继续运行。
+
+```bash
+mkdir -p .data
+nohup ./target/release/feishu-robot-bridge >> .data/bridge-run.log 2>&1 < /dev/null &
+```
+
+使用上述直接启动或后台启动命令后，可在项目根目录实时查看日志。
+
+```bash
+tail -f .data/bridge-run.log
 ```
 
 构建产物为 `target/release/feishu-robot-bridge`。单独运行二进制时，它以启动目录为配置目录，也可用 `--project-dir <目录>` 指定。`.env`、`.data` 和默认的 `system-prompt.md` 都从该目录定位。运行 Rust 服务无需安装 Node.js。
