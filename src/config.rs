@@ -7,7 +7,7 @@ use std::{env, fs};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::backend::BackendKind;
+use crate::backend::{BackendKind, OrcaModel, OrcaSandbox, OrcaSettings};
 
 /// 从环境变量和启动目录的 `.env` 加载桥接配置。
 pub(crate) struct Config {
@@ -52,7 +52,16 @@ impl Config {
         let backend = get("CODEX_BACKEND").filter(|value| !value.is_empty());
         let (backend, binary_key, default_binary) = match backend.as_deref() {
             None | Some("cli") => (BackendKind::Cli, "CODEX_BIN", "codex"),
-            Some("orca") => (BackendKind::Orca, "ORCA_BIN", "orca"),
+            Some("orca") => {
+                let model =
+                    parse_orca_model(get("ORCA_MODEL").as_deref(), get("ORCA_EFFORT").as_deref())?;
+                let sandbox = OrcaSandbox::parse(get("ORCA_SANDBOX").as_deref())?;
+                (
+                    BackendKind::Orca(OrcaSettings { model, sandbox }),
+                    "ORCA_BIN",
+                    "orca",
+                )
+            }
             _ => anyhow::bail!("CODEX_BACKEND 必须是 cli 或 orca。"),
         };
         let mut binary = PathBuf::from(
@@ -117,6 +126,20 @@ impl Config {
             child_env,
         })
     }
+}
+
+/// Orca 要求指定推理强度时同时提供模型 ID，具体取值由 Orca 校验。
+fn parse_orca_model(model: Option<&str>, effort: Option<&str>) -> Result<Option<OrcaModel>> {
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+    let effort = effort.map(str::trim).filter(|value| !value.is_empty());
+    ensure!(
+        effort.is_none() || model.is_some(),
+        "设置 ORCA_EFFORT 时必须同时设置 ORCA_MODEL。"
+    );
+    Ok(model.map(|id| OrcaModel {
+        id: id.to_owned(),
+        effort: effort.map(str::to_owned),
+    }))
 }
 
 /// 兼容 Node 版按应用 ID 和工作目录真实路径生成的数据库文件名。
@@ -235,6 +258,20 @@ pub(crate) async fn prepend_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orca_model_trims_values_and_requires_model_for_effort() -> Result<()> {
+        assert!(parse_orca_model(None, None)?.is_none());
+        assert!(parse_orca_model(Some("  "), Some(""))?.is_none());
+        let model = parse_orca_model(Some(" test-model "), Some("  "))?.unwrap();
+        assert_eq!(model.id, "test-model");
+        assert!(model.effort.is_none());
+        let model = parse_orca_model(Some("other-model"), Some(" high "))?.unwrap();
+        assert_eq!(model.effort.as_deref(), Some("high"));
+        assert!(parse_orca_model(None, Some("high")).is_err());
+        assert!(parse_orca_model(Some(" "), Some("high")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn dotenv_matches_node_quoting_comments_and_duplicate_keys() {

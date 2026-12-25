@@ -82,7 +82,7 @@ async fn serve(config: Config) -> Result<()> {
         .with_context(|| format!("无法打开桥接数据库 {}", state_path.display()))?;
     let backend_name = match backend {
         BackendKind::Cli => "cli",
-        BackendKind::Orca => "orca",
+        BackendKind::Orca(_) => "orca",
     };
     println!(
         "Codex 后端 {backend_name}，工作目录 {}",

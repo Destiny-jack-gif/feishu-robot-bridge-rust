@@ -72,11 +72,27 @@ tail -f .data/bridge-run.log
 
 | 配置 | 行为 |
 | --- | --- |
-| `CODEX_BACKEND` | 默认 `cli`，也可设为 `orca`。CLI 后端以只读沙箱运行。Orca 后端沿用应用中配置的 Codex 权限。 |
+| `CODEX_BACKEND` | 默认 `cli`，也可设为 `orca`。CLI 后端以只读沙箱运行。 |
 | `CODEX_BIN`、`ORCA_BIN` | 对应后端的可执行文件名或绝对路径。 |
+| `ORCA_MODEL` | 新建 Orca 会话使用的 Codex 模型 ID，留空时使用 Orca 默认模型。 |
+| `ORCA_EFFORT` | 可选。设置时必须同时指定 `ORCA_MODEL`，并使用该模型支持的推理强度。 |
+| `ORCA_SANDBOX` | 发送前为当前 Orca 会话设置沙箱。留空时保留会话权限。支持 `read-only`（只读，越权需批准）、`workspace-write`（工作区可写，自动审核）和 `danger-full-access`（关闭沙箱）。 |
 | `CODEX_WORKDIR` | Codex 工作目录，默认是 `.data/workspace`。 |
 | `CODEX_TIMEOUT_SECONDS` | 默认 300 秒，允许 1 至 3600 秒。 |
 | `CODEX_SYSTEM_PROMPT_FILE` | 系统提示词文件，默认 `system-prompt.md`。相对路径以配置目录为准。每轮读取最新内容，空文件关闭。 |
+
+以下 `.env` 示例指定模型、推理强度和只读沙箱。
+
+```dotenv
+CODEX_BACKEND=orca
+ORCA_MODEL=gpt-6-astra
+ORCA_EFFORT=high
+ORCA_SANDBOX=read-only
+```
+
+修改后重启桥接服务。模型和推理强度仅在创建会话时生效。沙箱权限也适用于已有会话，保存在该会话中，不影响其他会话。删除配置后会保留上次保存的权限。CLI 后端忽略以上 Orca 配置。
+
+Orca CLI 暂未提供沙箱参数。桥接通过本机 Orca 的 Unix 套接字读取并更新会话权限，已在 macOS 的 Orca 1.4.318 上验证。只读对应 Orca 的 `ask`，下轮执行时生效。运行时接口可能随 Orca 升级而变化，无法确认权限时桥接会停止发送该条消息。已发送的请求仍按原回执等待结果。
 
 图片保存在配置目录的 `.data/images`。CLI 通过 `--image` 接收附件，Orca 在对应会话里打开本地图片。
 

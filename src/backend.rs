@@ -13,6 +13,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
+mod orca_sandbox;
+pub use orca_sandbox::OrcaSandbox;
+
 /// 子进程的标准输出、错误输出各自的字节上限，也用于限制最终回复文件。
 const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 /// 启动检查的最长耗时。
@@ -27,12 +30,28 @@ const ORCA_WAIT_GRACE: Duration = Duration::from_secs(10);
 const ORCA_SESSION_PREFIX: &str = "orca_session_id:";
 
 /// Codex 轮次的执行方式。
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     /// 通过 Codex CLI 在只读沙箱中运行。
     Cli,
     /// 通过本机 Orca 结构化聊天运行。
-    Orca,
+    Orca(OrcaSettings),
+}
+
+/// Orca 后端的可选设置，未指定时沿用应用的配置。
+#[derive(Default)]
+pub struct OrcaSettings {
+    /// 仅新建会话时指定模型。
+    pub model: Option<OrcaModel>,
+    /// 每次发送新消息前确认的沙箱权限。
+    pub sandbox: Option<OrcaSandbox>,
+}
+
+/// 仅在新建 Orca 会话时指定的模型配置。
+pub struct OrcaModel {
+    /// Codex 提供的模型 ID。
+    pub id: String,
+    /// 模型支持的推理强度，留空时由 Orca 决定。
+    pub effort: Option<String>,
 }
 
 /// 本机后端与其工作目录和轮次时限。
@@ -82,16 +101,16 @@ impl Backend {
             timeout,
             child_env,
         };
-        match kind {
+        match backend.kind {
             BackendKind::Cli => backend.check_cli().await?,
-            BackendKind::Orca => backend.prepare_orca().await?,
+            BackendKind::Orca(_) => backend.prepare_orca().await?,
         }
         Ok(backend)
     }
 
     /// 已有 Orca 回执时可直接等待，跳过构建提示词和下载附件。
     pub fn resumes_request(&self, request_id: Option<&str>) -> bool {
-        self.kind == BackendKind::Orca && request_id.is_some_and(|id| !id.is_empty())
+        matches!(self.kind, BackendKind::Orca(_)) && request_id.is_some_and(|id| !id.is_empty())
     }
 
     /// 执行轮次，收到 Orca 会话和回执后立即通过回调保存。
@@ -105,7 +124,7 @@ impl Backend {
         ensure_running(shutdown)?;
         match self.kind {
             BackendKind::Cli => self.run_cli(turn, shutdown).await,
-            BackendKind::Orca => {
+            BackendKind::Orca(_) => {
                 self.run_orca(turn, shutdown, remember_session, remember_request)
                     .await
             }
@@ -240,6 +259,13 @@ impl Backend {
             Some(id) if self.resumes_request(Some(id)) => id.to_owned(),
             _ => {
                 ensure_running(shutdown)?;
+                if let BackendKind::Orca(settings) = &self.kind
+                    && let Some(sandbox) = settings.sandbox
+                {
+                    let session = thread_id.trim_start_matches(ORCA_SESSION_PREFIX);
+                    sandbox.apply(session).await?;
+                    ensure_running(shutdown)?;
+                }
                 let id = self.send_orca(&thread_id, &turn, &marker).await?;
                 remember_request(&id)?;
                 id
@@ -266,21 +292,26 @@ impl Backend {
     /// 等待启动命令结束，使关机时也能保存已创建的会话 ID。
     async fn launch_orca(&self) -> Result<String> {
         let workspace = format!("path:{}", self.orca_directory()?);
+        let mut args = vec![
+            "agent",
+            "launch",
+            "--agent",
+            "codex",
+            "--surface",
+            "chat",
+            "--worktree",
+            &workspace,
+        ];
+        if let BackendKind::Orca(settings) = &self.kind
+            && let Some(model) = &settings.model
+        {
+            args.extend(["--model", model.id.as_str()]);
+            if let Some(effort) = &model.effort {
+                args.extend(["--effort", effort.as_str()]);
+            }
+        }
         let result = self
-            .orca_call::<OrcaLaunch>(
-                &[
-                    "agent",
-                    "launch",
-                    "--agent",
-                    "codex",
-                    "--surface",
-                    "chat",
-                    "--worktree",
-                    &workspace,
-                ],
-                ORCA_COMMAND_TIMEOUT,
-                None,
-            )
+            .orca_call::<OrcaLaunch>(&args, ORCA_COMMAND_TIMEOUT, None)
             .await?
             .require_ok("agent launch")?;
         let session_id = result
@@ -689,6 +720,49 @@ printf '  回复  \n' > "$reply"
     }
 
     #[tokio::test]
+    async fn orca_launch_passes_model_and_optional_effort() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let script = r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+    'worktree show') printf '%s\n' '{"ok":true}' ;;
+    'agent launch')
+        shift 8
+        printf '%s\n' "$@" > args
+        printf '%s\n' '{"ok":true,"result":{"outcome":{"kind":"structured","sessionId":"test"}}}'
+        ;;
+    *) exit 1 ;;
+esac
+"#;
+        let binary = fixture(directory.path(), "orca mock", script)?;
+        for (effort, expected) in [
+            (None, "--model\ntest-model\n"),
+            (Some("high"), "--model\ntest-model\n--effort\nhigh\n"),
+        ] {
+            let backend = Backend::new(
+                BackendKind::Orca(OrcaSettings {
+                    model: Some(OrcaModel {
+                        id: "test-model".to_owned(),
+                        effort: effort.map(str::to_owned),
+                    }),
+                    ..Default::default()
+                }),
+                binary.clone(),
+                directory.path().to_path_buf(),
+                Duration::from_secs(5),
+                HashMap::new(),
+            )
+            .await?;
+            backend.launch_orca().await?;
+            assert_eq!(
+                fs::read_to_string(directory.path().join("args"))?,
+                format!("{expected}--environment\nlocal\n--json\n")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn orca_persists_receipt_before_shutdown_and_resumes_without_resend() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let script = r#"#!/bin/sh
@@ -709,6 +783,8 @@ case "$1 $2" in
     'agent launch')
         [ "$3 $4 $5 $6" = '--agent codex --surface chat' ]
         [ "$7" = '--worktree' ] && [ "$8" = "path:$(pwd -P)" ]
+        shift 8
+        [ "$*" = '--environment local --json' ]
         printf '%s\n' '{"ok":true,"result":{"outcome":{"kind":"structured","sessionId":"test-session"}}}'
         ;;
     'agent send')
@@ -739,7 +815,7 @@ esac
 "#;
         let binary = fixture(directory.path(), "orca mock", script)?;
         let backend = Backend::new(
-            BackendKind::Orca,
+            BackendKind::Orca(OrcaSettings::default()),
             binary,
             fs::canonicalize(directory.path())?,
             Duration::from_secs(5),
